@@ -26,22 +26,29 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'format': 'best[ext=mp4][filesize<48M]/best[filesize<48M]',
             'outtmpl': 'video.%(ext)s',
             'quiet': True,
+            'concurrent_fragment_downloads': 5,
+            'buffer_size': 1048576,
+            'http_chunk_size': 10485760,
+            'retries': 10,
+            'fragment_retries': 10,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             filename = ydl.prepare_filename(info)
-        await update.message.reply_video(video=open(filename, 'rb'), caption="Ho gaya ji! ✅")
+        await update.message.reply_document(document=open(filename, 'rb'), caption="Here is your video 🎬")
         os.remove(filename)
     except Exception as e:
-        await update.message.reply_text(f"Error aa gaya ji: {e}")
+        await update.message.reply_text(f"Error: {e}")
 
 def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=10000)
+
+def main():
+    threading.Thread(target=run_flask, daemon=True).start()
+    app_bot = Application.builder().token(TOKEN).build()
+    app_bot.add_handler(CommandHandler("start", start))
+    app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
+    app_bot.run_polling()
 
 if __name__ == "__main__":
-    threading.Thread(target=run_flask, daemon=True).start()
-    application = Application.builder().token(TOKEN).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
-    application.run_polling()
+    main()

@@ -1,58 +1,83 @@
-import os
-import threading
+import os, requests, subprocess, threading
 from flask import Flask
-import yt_dlp
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-TOKEN = os.environ.get("BOT_TOKEN")
-app = Flask(__name__)
+TOKEN = os.getenv("BOT_TOKEN")
+app_flask = Flask(__name__)
 
-@app.route('/')
+@app_flask.route('/')
 def home():
     return "Bot is Alive!"
 
+def run_flask():
+    port = int(os.environ.get("PORT", 10000))
+    app_flask.run(host="0.0.0.0", port=port)
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Namaste ji! 🙏 YouTube link bhejo, main download karke de dunga.\n\nRestart karna hai ta /restart likho.")
+    await update.message.reply_text("Bot Live hai ✅\nLink bhejo - YouTube / Drive / Direct")
 
-async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Bot theek hai ji ✅\nJe ruk gaya hai ta Render te ja ke Restart Service dabbo, main apne aap theek ho javanga.")
-
-async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    url = update.message.text.strip()
-    if "youtube.com" not in url and "youtu.be" not in url:
-        await update.message.reply_text("Eh YouTube link ni lag reha ji, sahi link bhejo.")
+async def leech(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message.reply_to_message or update.message
+    url = None
+    if msg.text and "http" in msg.text:
+        url = msg.text.strip().split()[0]
+    elif msg.document or msg.audio or msg.video or msg.photo:
+        await update.message.reply_text("Telegram file mili ✅ Download ho rahi hai...")
+        file = await (msg.document or msg.audio or msg.video or msg.photo[-1]).get_file()
+        await file.download_to_drive("downloaded_file")
+        await update.message.reply_text("Ho gaya ✅")
         return
-    await update.message.reply_text("Download ho reha hai ji, thoda wait karo... ⏳")
+    else:
+        await update.message.reply_text("Link bhejo ya file te reply karke /leech likho")
+        return
+
+    await update.message.reply_text(f"Link mil gaya: {url}\nDownload ho reha hai... ⏳")
+
+    if "drive.google.com" in url:
+        try:
+            subprocess.run(["gdown", url, "-O", "drive_file"], check=True, timeout=300)
+            await update.message.reply_document(document=open("drive_file", "rb"))
+            return
+        except Exception as e:
+            await update.message.reply_text(f"Drive Error: {e}")
+            return
+
+    if url.endswith((".mp4",".mp3",".pdf",".zip",".mkv",".jpg",".png")):
+        try:
+            r = requests.get(url, stream=True, timeout=60)
+            with open("direct_file", "wb") as f:
+                for chunk in r.iter_content(1024*1024):
+                    f.write(chunk)
+            await update.message.reply_document(document=open("direct_file","rb"))
+            return
+        except Exception as e:
+            await update.message.reply_text(f"Direct Error: {e}")
+            return
+
     try:
-        ydl_opts = {
-            'format': 'best[ext=mp4][filesize<48M]/best[filesize<48M]',
-            'outtmpl': 'video.%(ext)s',
-            'quiet': True,
-            'concurrent_fragment_downloads': 5,
-            'buffer_size': 1048576,
-            'http_chunk_size': 10485760,
-            'retries': 10,
-            'fragment_retries': 10,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-        await update.message.reply_document(document=open(filename, 'rb'), caption="Here is your video 🎬")
-        os.remove(filename)
+        cmd = ["yt-dlp", "-o", "yt_file.%(ext)s", "--no-playlist"]
+        if os.path.exists("cookies.txt"):
+            cmd += ["--cookies", "cookies.txt"]
+        cmd += ["--user-agent", "Mozilla/5.0", "--extractor-args", "youtube:player_client=android", url]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode != 0:
+            await update.message.reply_text(f"YouTube block ❌ Cookies.txt pao.\nError: {result.stderr[-500:]}")
+            return
+        for file in os.listdir("."):
+            if file.startswith("yt_file"):
+                await update.message.reply_document(document=open(file,"rb"))
+                os.remove(file)
+                break
+        await update.message.reply_text("Ho Gaya ✅")
     except Exception as e:
         await update.message.reply_text(f"Error: {e}")
 
-def run_flask():
-    app.run(host="0.0.0.0", port=10000)
-
-def main():
-    threading.Thread(target=run_flask, daemon=True).start()
-    app_bot = Application.builder().token(TOKEN).build()
-    app_bot.add_handler(CommandHandler("start", start))
-    app_bot.add_handler(CommandHandler("restart", restart))
-    app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
-    app_bot.run_polling(drop_pending_updates=True)
-
 if __name__ == "__main__":
-    main()
+    threading.Thread(target=run_flask, daemon=True).start()
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("leech", leech))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, leech))
+    print("Bot is running...")
+    app.run_polling()

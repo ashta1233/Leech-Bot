@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 from flask import Flask
 import yt_dlp
@@ -13,7 +14,12 @@ def home():
     return "Bot is Alive!"
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Namaste ji! 🙏 YouTube link bhejo, main download karke de dunga.")
+    await update.message.reply_text("Namaste ji! 🙏 YouTube link bhejo, main download karke de dunga.\n\nRestart karna hai ta /restart likho.")
+
+async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Bot restart ho reha hai ji... 1 minute wait karo 🔄")
+    # Render nu bolde haan bot band karke fer chala de
+    os._exit(1)
 
 async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = update.message.text.strip()
@@ -47,6 +53,7 @@ def main():
     threading.Thread(target=run_flask, daemon=True).start()
     app_bot = Application.builder().token(TOKEN).build()
     app_bot.add_handler(CommandHandler("start", start))
+    app_bot.add_handler(CommandHandler("restart", restart))
     app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
     app_bot.run_polling()
 

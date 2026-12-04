@@ -1,6 +1,6 @@
-python-telegram-bot
+python-telegram-bot==20.7
 Flask
 yt-dlp
-gdown
 requests
 aiohttp
+python-dotenv

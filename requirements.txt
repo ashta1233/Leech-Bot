@@ -4,3 +4,5 @@ yt-dlp
 requests
 aiohttp
 python-dotenv
+pyrogram
+tgcrypt

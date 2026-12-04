@@ -1,162 +1,240 @@
-import os, time, subprocess, threading, requests
-from flask import Flask
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+import os
+import re
+import time
+import json
+import asyncio
+import shutil
+import subprocess
+import requests
+import aiohttp
+from urllib.parse import urlparse, unquote
+from dotenv import load_dotenv
+from pyrogram import Client, filters, enums
+from pyrogram.types import Message
+from pyrogram.errors import FloodWait
+import yt_dlp
 
-TOKEN = os.environ.get("BOT_TOKEN")
-YT_COOKIES = os.environ.get("YT_COOKIES", "")
+load_dotenv()
 
-# --- Cookies file banao (YouTube layi) ---
-if YT_COOKIES:
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DUMP_CHANNEL = int(os.getenv("DUMP_CHANNEL", "0")) if os.getenv("DUMP_CHANNEL") else None
+COOKIES_TXT = os.getenv("COOKIES_TXT", "")
+MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "2"))
+DOWNLOAD_DIR = "downloads"
+
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+app = Client("leech_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+active_downloads = 0
+semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+
+# ---------- HELPERS ----------
+
+def is_youtube_link(url: str):
+    url = url.lower()
+    return "youtube.com" in url or "youtu.be" in url or "music.youtube.com" in url
+
+def is_google_drive_link(url: str):
+    url = url.lower()
+    return (
+        "drive.google.com" in url
+        or "docs.google.com" in url
+        or "googleusercontent.com" in url
+        or "video-downloads.googleusercontent.com" in url
+        or "lh3.googleusercontent.com" in url
+    )
+
+def is_direct_file_link(url: str):
+    # FIX: ?expire=... to baad wala hissa kadd do, nahi ta .mp4 check fail ho janda si
+    clean = url.split("?")[0].split("#")[0].lower()
+    return clean.endswith((".mp4", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".m4a", ".flac", ".wav", ".pdf", ".zip", ".rar", ".7z", ".jpg", ".jpeg", ".png", ".epub", ".txt"))
+
+def get_filename_from_url(url: str):
+    # googleusercontent link ch filename nahi hunda, is layi default naam
+    path = urlparse(url).path
+    name = os.path.basename(path)
+    name = unquote(name)
+    if not name or "." not in name:
+        if "googleusercontent" in url:
+            return "drive_video.mp4"
+        return "downloaded_file"
+    return name
+
+async def upload_progress(current, total, message, start_time, filename):
     try:
-        with open("cookies.txt", "w") as f:
-            f.write(YT_COOKIES)
-        print("cookies.txt ban gaya")
+        percent = current * 100 / total if total else 0
+        speed = current / (time.time() - start_time + 0.01)
+        eta = (total - current) / (speed + 0.01) if total else 0
+        text = (
+            f"📤 **Uploading:** `{filename}`\n"
+            f"▓▓▓ `{percent:.1f}%`\n"
+            f"⚡ Speed: {speed/1024/1024:.2f} MB/s | ETA: {int(eta)}s"
+        )
+        await message.edit_text(text)
+    except Exception:
+        pass
+
+async def download_progress(current, total, message, start_time, filename):
+    try:
+        percent = current * 100 / total if total else 0
+        speed = current / (time.time() - start_time + 0.01)
+        text = (
+            f"📥 **Downloading:** `{filename}`\n"
+            f"▓▓▓ `{percent:.1f}%`\n"
+            f"⚡ Speed: {speed/1024/1024:.2f} MB/s"
+        )
+        await message.edit_text(text)
+    except Exception:
+        pass
+
+# ---------- DIRECT DOWNLOAD ----------
+
+async def download_direct(url, dest_path, status_msg, filename):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    }
+    start = time.time()
+    async with aiohttp.ClientSession(headers=headers) as session:
+        async with session.get(url, allow_redirects=True) as resp:
+            if resp.status != 200:
+                raise Exception(f"Download failed, status: {resp.status}")
+            total = int(resp.headers.get("Content-Length", 0))
+            downloaded = 0
+            with open(dest_path, "wb") as f:
+                async for chunk in resp.content.iter_chunked(1024*1024):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded % (5*1024*1024) < 1024*1024:
+                        await download_progress(downloaded, total, status_msg, start, filename)
+    return dest_path
+
+# ---------- YT-DLP ----------
+
+async def download_ytdlp(url, status_msg):
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    ydl_opts = {
+        "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
+        "format": "best[height<=720]/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    if COOKIES_TXT and os.path.exists("cookies.txt"):
+        ydl_opts["cookiefile"] = "cookies.txt"
+
+    def run():
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            return ydl.prepare_filename(info)
+
+    try:
+        filepath = await asyncio.to_thread(run)
+        return filepath
     except Exception as e:
-        print(f"Cookie error: {e}")
+        err = str(e).lower()
+        if "sign in" in err or "bot" in err or "cookies" in err or "confirm" in err:
+            raise Exception("⚠️ YouTube block: Cookies.txt pao!\n\nCookies.txt mangwao admin se.")
+        raise e
 
-# --- Keep Alive (Render layi) ---
-app_flask = Flask(__name__)
-@app_flask.route('/')
-def home():
-    return "Bot is running"
+# ---------- MAIN LEECH ----------
 
-def run_flask():
-    app_flask.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+@app.on_message(filters.command(["leech", "leechx", "ytdl"]) & filters.private)
+async def leech_handler(client, message: Message):
+    global active_downloads
 
-threading.Thread(target=run_flask, daemon=True).start()
+    if len(message.command) < 2:
+        await message.reply_text("❌ Link bhejo:\n`/leech <link>`")
+        return
 
-# --- Status Bar Helpers ---
-def make_bar(percent):
-    filled = int(percent / 5)
-    return "█" * filled + "░" * (20 - filled)
+    url = message.command[1].strip()
+    # agar link <> ch hai ta saaf karo
+    url = url.strip("<>")
 
-def format_size(size):
-    for unit in ['B', 'KB', 'MB', 'GB']:
-        if size < 1024:
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TB"
+    status_msg = await message.reply_text("🔍 Link check kar reha...")
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Bot Live hai ✅ Link bhejo - YouTube / Drive / Direct\nYa kise file te reply karke /leech likho")
-
-# --- MAIN LEECH FUNCTION ---
-async def leech(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-
-    # 1. Agar kise Telegram file te reply karke /leech kitta hai
-    if msg.reply_to_message and (msg.reply_to_message.document or msg.reply_to_message.audio or msg.reply_to_message.video or msg.reply_to_message.voice):
-        status_msg = await msg.reply_text("⬇️ Downloading Telegram file...\n\n░░░░░░░░░░░░░░░░░░░░ 0%")
+    async with semaphore:
         try:
-            file_obj = msg.reply_to_message.document or msg.reply_to_message.audio or msg.reply_to_message.video or msg.reply_to_message.voice
-            tg_file = await file_obj.get_file()
-            await tg_file.download_to_drive("telegram_file")
-            await status_msg.edit_text("⬆️ Uploading to Telegram...\n\n████████████████████ 100%")
-            await msg.reply_document(document=open("telegram_file", "rb"))
-            os.remove("telegram_file")
-            await status_msg.edit_text("Ho Gaya ✅")
-        except Exception as e:
-            await status_msg.edit_text(f"Error: {e}")
-        return
+            # ===== FIX YAHAN HAI - PEHLA DIRECT / DRIVE CHECK =====
+            if is_google_drive_link(url) or is_direct_file_link(url):
+                filename = get_filename_from_url(url)
+                # googleusercontent ch .mp4 nahi hunda, ta extension fix karo
+                if "googleusercontent" in url and "." not in filename:
+                    filename = "drive_video.mp4"
 
-    # 2. Link wala case
-    url = msg.text.strip()
-    # /leech command naal link aaya hove taan
-    if url.startswith("/leech"):
-        url = url.replace("/leech", "").strip()
-    if not url:
-        await msg.reply_text("Link bhejo ya file te reply karke /leech likho")
-        return
+                dest = os.path.join(DOWNLOAD_DIR, filename)
+                await status_msg.edit_text(f"📥 **Direct / Drive Download:** `{filename}`\n\nYouTube nahi, sidha download ho reha...")
+                await download_direct(url, dest, status_msg, filename)
+                filepath = dest
 
-    status_msg = await msg.reply_text("⏳ Download shuru ho reha hai... 0%")
-    last_update = [0]
+            elif is_youtube_link(url):
+                await status_msg.edit_text("▶️ YouTube link hai, yt-dlp naal download kar reha...")
+                filepath = await download_ytdlp(url, status_msg)
 
-    async def update_progress(text):
-        now = time.time()
-        if now - last_update[0] > 2:  # Har 2 sec baad hi update - spam nahi
+            else:
+                # Aakhri try - direct samajh ke download karo, YouTube na samjho
+                filename = get_filename_from_url(url)
+                dest = os.path.join(DOWNLOAD_DIR, filename)
+                await status_msg.edit_text(f"📥 **Direct Download try:** `{filename}`")
+                try:
+                    await download_direct(url, dest, status_msg, filename)
+                    filepath = dest
+                except Exception:
+                    await status_msg.edit_text("▶️ Direct fail, yt-dlp try kar reha...")
+                    filepath = await download_ytdlp(url, status_msg)
+
+            # ---------- UPLOAD TO TELEGRAM ----------
+            if not os.path.exists(filepath):
+                await status_msg.edit_text("❌ File nahi mili download to baad.")
+                return
+
+            filename = os.path.basename(filepath)
+            await status_msg.edit_text(f"📤 **Uploading:** `{filename}`")
+
+            start = time.time()
+            sent = await message.reply_video(
+                video=filepath,
+                caption=f"✅ `{filename}`",
+                progress=upload_progress,
+                progress_args=(status_msg, start, filename)
+            ) if filepath.lower().endswith((".mp4", ".mkv", ".webm", ".mov")) else await message.reply_document(
+                document=filepath,
+                caption=f"✅ `{filename}`",
+                progress=upload_progress,
+                progress_args=(status_msg, start, filename)
+            )
+
+            if DUMP_CHANNEL:
+                try:
+                    await sent.copy(DUMP_CHANNEL)
+                except Exception:
+                    pass
+
+            await status_msg.edit_text("✅ **Ho gya!**")
+            # cleanup
             try:
-                await status_msg.edit_text(text)
-                last_update[0] = now
-            except:
+                os.remove(filepath)
+            except Exception:
                 pass
 
-    try:
-        # --- DIRECT FILE (mp4, mp3, pdf, zip, mkv) ---
-        if url.endswith((".mp4", ".mp3", ".pdf", ".zip", ".mkv", ".jpg", ".png", ".m4a", ".webm")):
-            r = requests.get(url, stream=True, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
-            total = int(r.headers.get('content-length', 0))
-            downloaded = 0
-            start_time = time.time()
-            with open("direct_file", "wb") as f:
-                for chunk in r.iter_content(1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if total > 0:
-                            percent = (downloaded / total) * 100
-                            elapsed = time.time() - start_time
-                            speed = downloaded / elapsed if elapsed > 0 else 0
-                            await update_progress(
-                                f"⬇️ Downloading...\n\n{make_bar(percent)} {percent:.1f}%\n\n{format_size(downloaded)} / {format_size(total)}\nSpeed: {format_size(speed)}/s"
-                            )
-            await status_msg.edit_text("⬆️ Uploading to Telegram...\n\n████████████████████ 100%")
-            await msg.reply_document(document=open("direct_file", "rb"))
-            os.remove("direct_file")
-            await status_msg.edit_text("Ho Gaya ✅")
-            return
+        except FloodWait as e:
+            await asyncio.sleep(e.value)
+            await status_msg.edit_text("⏳ FloodWait, dobara try karo.")
+        except Exception as e:
+            await status_msg.edit_text(f"❌ **Error:** `{str(e)[:500]}`")
 
-        # --- YOUTUBE / DRIVE / DDSTREAM / HOR SAB (yt-dlp) ---
-        cmd = ["yt-dlp", "-o", "yt_file.%(ext)s", "--no-playlist", "--newline",
-               "--progress-template", "PROGRESS:%(progress.downloaded_bytes)s/%(progress.total_bytes)s"]
-        if os.path.exists("cookies.txt"):
-            cmd += ["--cookies", "cookies.txt"]
-        cmd += ["--user-agent", "Mozilla/5.0",
-                "--extractor-args", "youtube:player_client=android",
-                url]
-
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        for line in proc.stdout:
-            if "PROGRESS:" in line:
-                try:
-                    parts = line.strip().split("PROGRESS:")[1].split("/")
-                    down = int(float(parts[0]))
-                    tot = int(float(parts[1])) if parts[1] not in ("NA", "None", "") else 0
-                    if tot > 0:
-                        percent = (down / tot) * 100
-                        await update_progress(
-                            f"⬇️ Downloading...\n\n{make_bar(percent)} {percent:.1f}%\n\n{format_size(down)} / {format_size(tot)}"
-                        )
-                    else:
-                        await update_progress(f"⬇️ Downloading...\n\n{format_size(down)} download ho gaya...")
-                except:
-                    pass
-        proc.wait()
-
-        if proc.returncode != 0:
-            await status_msg.edit_text("YouTube block ❌ Cookies.txt pao. Ya dooja link try karo.")
-            return
-
-        found = False
-        for file in os.listdir("."):
-            if file.startswith("yt_file"):
-                await status_msg.edit_text("⬆️ Uploading to Telegram...\n\n████████████████████ 100%")
-                await msg.reply_document(document=open(file, "rb"))
-                os.remove(file)
-                found = True
-                break
-        if found:
-            await status_msg.edit_text("Ho Gaya ✅")
-        else:
-            await status_msg.edit_text("File nahi milli ❌ Link check karo.")
-
-    except Exception as e:
-        await status_msg.edit_text(f"Error: {e}")
+@app.on_message(filters.command(["start"]) & filters.private)
+async def start_handler(client, message: Message):
+    await message.reply_text(
+        "👋 **Leech Bot Ready!**\n\n"
+        "Commands:\n"
+        "`/leech <link>` - Direct / Drive / YouTube download\n\n"
+        "Drive da `googleusercontent.com` wala link vi sidha chalega."
+    )
 
 if __name__ == "__main__":
-    app = ApplicationBuilder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("leech", leech))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, leech))
-    print("Bot is running...")
-    app.run_polling()
+    print("Bot started...")
+    app.run()
